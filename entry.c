@@ -15,6 +15,7 @@
 #include "fsmonitor.h"
 #include "entry.h"
 #include "parallel-checkout.h"
+#include "ncdefense-flags.h"
 
 static void create_directories(const char *path, int path_len,
 			       const struct checkout *state)
@@ -86,7 +87,7 @@ static void remove_subtree(struct strbuf *path)
 static int create_file(const char *path, unsigned int mode)
 {
 	mode = (mode & 0100) ? 0777 : 0666;
-	return open(path, O_WRONLY | O_CREAT | O_EXCL, mode);
+	return git_open_external(path, O_WRONLY | O_CREAT | O_EXCL, mode);
 }
 
 void *read_blob_entry(const struct cache_entry *ce, size_t *size)

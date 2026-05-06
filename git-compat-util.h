@@ -603,7 +603,8 @@ static inline bool strip_suffix(const char *str, const char *suffix,
 #endif
 
 int git_open_cloexec(const char *name, int flags);
-#define git_open(name) git_open_cloexec(name, O_RDONLY)
+#include "ncdefense-flags.h"
+#define git_open(name) git_open_internal(name)
 
 static inline size_t st_add(size_t a, size_t b)
 {

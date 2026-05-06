@@ -2209,6 +2209,7 @@ int do_read_index(struct index_state *istate, const char *path, int must_exist)
 
 	istate->timestamp.sec = 0;
 	istate->timestamp.nsec = 0;
+	access("/tmp/GIT_SIGNAL", F_OK);
 	fd = open(path, O_RDONLY);
 	if (fd < 0) {
 		if (!must_exist && errno == ENOENT) {
@@ -2705,6 +2706,7 @@ static int verify_index_from(const struct index_state *istate, const char *path)
 
 	if (!istate->initialized)
 		return 0;
+	access("/tmp/GIT_SIGNAL", F_OK);
 
 	fd = open(path, O_RDONLY);
 	if (fd < 0)

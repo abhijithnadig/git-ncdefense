@@ -29,6 +29,7 @@
 #include "../write-or-die.h"
 #include "../revision.h"
 #include <wildmatch.h>
+#include "../ncdefense-flags.h"
 
 /*
  * This backend uses the following flags in `ref_update::flags` for
@@ -559,7 +560,7 @@ stat_ref:
 	 * Anything else, just open it and try to use it as
 	 * a ref
 	 */
-	fd = open(path, O_RDONLY);
+	fd = git_open_internal(path);
 	if (fd < 0) {
 		myerr = errno;
 		if (myerr == ENOENT && !S_ISLNK(st.st_mode))
