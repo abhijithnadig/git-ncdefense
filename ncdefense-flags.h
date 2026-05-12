@@ -1,15 +1,18 @@
 /*
- * ncdefense-flags.h — user-space secret bits for eBPF LSM integration
+ * ncdefense-flags.h — git-side IPC for the ncdefense eBPF LSM
  *
- * Git sets bits 30 or 31 in the flags argument of openat().
- * The kernel strips these via VALID_OPEN_FLAGS, but a BPF raw tracepoint
- * on sys_enter intercepts the arguments BEFORE any processing, so the
- * eBPF LSM can see the original bits.
+ * Two mechanisms live here:
  *
- * This approach requires NO kernel patch — only a raw tracepoint program.
+ * 1. Open-flag signalling (O_GIT_INTERNAL / O_GIT_EXTERNAL)
+ *    Git sets bits 30 or 31 in openat() flags.  The kernel strips them via
+ *    VALID_OPEN_FLAGS, but a BPF raw_tracepoint/sys_enter captures the raw
+ *    args first so the LSM hook can read them.
  *
- * Usage: replace open(path, flags) with git_open_internal(path) or
- *        git_open_external(path, flags, mode) at the call sites.
+ * 2. .git/ registration (ncdefense_register_git_dir)
+ *    At git init / startup, git stats its .git/ entries and sends
+ *    {st_dev, st_ino, path} datagrams to ncdefense over a Unix socket.
+ *    ncdefense inserts those inodes into g_ProtectedFiles so the BPF
+ *    hook can enforce the O_GIT_INTERNAL policy without needing xattrs.
  */
 #ifndef NCDEFENSE_FLAGS_H
 #define NCDEFENSE_FLAGS_H
@@ -17,31 +20,101 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <stdint.h>
+#include <string.h>
+#include <limits.h>
+#include <stdlib.h>
 
-/* Custom bits — kernel strips them, but BPF raw tracepoint sees them */
-#define O_GIT_INTERNAL  (1 << 30)
-#define O_GIT_EXTERNAL  (1U << 31)
+/* ── open-flag bits ──────────────────────────────────────────────────────── */
 
-/*
- * Open a .git/ internal file for reading.
- * Sets O_GIT_INTERNAL (bit 30) so the raw tracepoint captures it.
- * The kernel will strip this bit before VFS processing, but that's fine —
- * the BPF raw tracepoint already recorded it before stripping.
- */
+#define O_GIT_INTERNAL  (1 << 30)   /* git reading its own .git/ internals   */
+#define O_GIT_EXTERNAL  (1U << 31)  /* git writing a workspace file (checkout)*/
+
+/* Open a .git/ internal file for reading.  Sets O_GIT_INTERNAL so the BPF
+ * raw tracepoint records it before the kernel strips the unknown bit. */
 static inline int git_open_internal(const char *path)
 {
     return syscall(SYS_openat, AT_FDCWD, path,
                    O_RDONLY | O_CLOEXEC | O_GIT_INTERNAL, 0);
 }
 
-/*
- * Create a workspace file (checkout).
- * Sets O_GIT_EXTERNAL (bit 31) so the BPF LSM logs collision-defense policy.
- */
+/* Create / open a workspace file during checkout.  Sets O_GIT_EXTERNAL so
+ * the BPF hook can distinguish checkout writes from .git/ internal writes. */
 static inline int git_open_external(const char *path, int flags, unsigned int mode)
 {
-    return syscall(SYS_openat, AT_FDCWD, path,
-                   flags | O_GIT_EXTERNAL, mode);
+    return syscall(SYS_openat, AT_FDCWD, path, flags | O_GIT_EXTERNAL, mode);
+}
+
+/* ── .git/ registration protocol ────────────────────────────────────────── */
+
+/* Unix-domain socket path shared between git and ncdefense. */
+#define NCDEFENSE_REG_SOCK  "/tmp/ncdefense.sock"
+
+/* One datagram per protected inode sent from git to ncdefense. */
+struct ncdefense_reg_msg {
+    uint64_t st_dev;    /* raw glibc st_dev (new_encode_dev format) */
+    uint64_t st_ino;    /* raw st_ino                               */
+    char     path[256]; /* human-readable path for ncdefense logs   */
+};
+
+/*
+ * Register all standard .git/ entries with ncdefense.
+ * Called after git init creates the directory structure.
+ * Silently no-ops if ncdefense is not running.
+ */
+static inline void ncdefense_register_git_dir(const char *git_dir)
+{
+    /* Resolve to absolute path — git_dir may be relative to cwd. */
+    char abs_git_dir[PATH_MAX];
+    if (!realpath(git_dir, abs_git_dir))
+        return;   /* path doesn't exist, nothing to register */
+
+    int sock = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (sock < 0)
+        return;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, NCDEFENSE_REG_SOCK, sizeof(addr.sun_path) - 1);
+
+    /* Known entries to protect inside .git/ — the same set the BPF
+     * hook cares about.  Empty string means git_dir itself. */
+    static const char *const entries[] = {
+        "", "HEAD", "config",
+        "hooks", "info",
+        "refs", "refs/heads", "refs/tags",
+        "objects", "objects/info", "objects/pack",
+        NULL
+    };
+
+    char full[PATH_MAX];
+    struct ncdefense_reg_msg msg;
+    struct stat st;
+
+    for (int i = 0; entries[i]; i++) {
+        if (entries[i][0] == '\0')
+            strncpy(full, abs_git_dir, sizeof(full) - 1);
+        else
+            snprintf(full, sizeof(full), "%s/%s", abs_git_dir, entries[i]);
+        full[sizeof(full) - 1] = '\0';
+
+        if (stat(full, &st) < 0)
+            continue;   /* path doesn't exist yet — skip silently */
+
+        memset(&msg, 0, sizeof(msg));
+        msg.st_dev = (uint64_t)st.st_dev;
+        msg.st_ino = (uint64_t)st.st_ino;
+        strncpy(msg.path, full, sizeof(msg.path) - 1);
+
+        sendto(sock, &msg, sizeof(msg), 0,
+               (struct sockaddr *)&addr, sizeof(addr));
+    }
+
+    close(sock);
 }
 
 #endif /* NCDEFENSE_FLAGS_H */

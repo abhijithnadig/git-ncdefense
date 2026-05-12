@@ -26,7 +26,6 @@
 #include "trace2.h"
 #include "worktree.h"
 #include "ncdefense-flags.h"
-#include <sys/xattr.h>
 
 static int inside_git_dir = -1;
 static int inside_work_tree = -1;
@@ -2023,6 +2022,11 @@ const char *setup_git_directory_gently(int *nongit_ok)
 
 	setup_original_cwd();
 
+	/* ncdefense: register .git/ entries on every git startup so the eBPF
+	 * LSM can protect them even for repos that pre-exist ncdefense. */
+	if (startup_info->have_repository && gitdir.len)
+		ncdefense_register_git_dir(gitdir.buf);
+
 	strbuf_release(&dir);
 	strbuf_release(&gitdir);
 	strbuf_release(&report);
@@ -2788,11 +2792,6 @@ int init_db(const char *git_dir, const char *real_git_dir,
 
 	safe_create_dir(the_repository, git_dir, 0);
 
-	/* ncdefense: stamp .git/ dir with xattr for inode-based identification */
-	if (setxattr(git_dir, "user.ncdefense_git_dir", "1", 1, 0) < 0)
-		warning(_("ncdefense: failed to set xattr on %s: %s"),
-			git_dir, strerror(errno));
-
 	reinit = create_default_files(template_dir, original_git_dir,
 				      &repo_fmt, init_shared_repository);
 
@@ -2800,25 +2799,9 @@ int init_db(const char *git_dir, const char *real_git_dir,
 		create_reference_database(initial_branch, flags & INIT_DB_QUIET);
 	create_object_directory();
 
-	/* ncdefense: stamp key .git/ files and subdirs AFTER all are created.
-	 * Include subdirectories (hooks/, info/, refs/) so that inode_create
-	 * can block attacker writes anywhere inside the .git/ tree. */
-	{
-		static const char *const ncdef_paths[] = {
-			"HEAD", "config", "packed-refs",
-			"hooks", "info", "refs", "refs/heads", "refs/tags",
-			NULL
-		};
-		char ncdef_path[PATH_MAX];
-		for (int _i = 0; ncdef_paths[_i]; _i++) {
-			snprintf(ncdef_path, sizeof(ncdef_path), "%s/%s",
-				 git_dir, ncdef_paths[_i]);
-			if (setxattr(ncdef_path, "user.ncdefense_git_dir",
-				     "1", 1, 0) < 0 && errno != ENOENT)
-				warning(_("ncdefense: xattr failed on %s: %s"),
-					ncdef_path, strerror(errno));
-		}
-	}
+	/* ncdefense: register .git/ entries with the ncdefense daemon so it
+	 * can protect them via the eBPF LSM without requiring xattr support. */
+	ncdefense_register_git_dir(git_dir);
 
 	if (repo_settings_get_shared_repository(the_repository)) {
 		char buf[10];
