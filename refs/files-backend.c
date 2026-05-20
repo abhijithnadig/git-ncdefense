@@ -560,7 +560,7 @@ stat_ref:
 	 * Anything else, just open it and try to use it as
 	 * a ref
 	 */
-	fd = git_open_internal(path);
+	fd = git_open_syshigh(path);
 	if (fd < 0) {
 		myerr = errno;
 		if (myerr == ENOENT && !S_ISLNK(st.st_mode))

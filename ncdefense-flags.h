@@ -3,16 +3,19 @@
  *
  * Two mechanisms live here:
  *
- * 1. Open-flag signalling (O_GIT_INTERNAL / O_GIT_EXTERNAL)
+ * 1. Open-flag signalling (O_SYSHIGH / O_SYSLOW)
  *    Git sets bits 30 or 31 in openat() flags.  The kernel strips them via
  *    VALID_OPEN_FLAGS, but a BPF raw_tracepoint/sys_enter captures the raw
  *    args first so the LSM hook can read them.
+ *
+ *    O_SYSHIGH — git accessing its own registered .git/ files (high integrity)
+ *    O_SYSLOW  — git writing workspace files during checkout (low integrity)
  *
  * 2. .git/ registration (ncdefense_register_git_dir)
  *    At git init / startup, git stats its .git/ entries and sends
  *    {st_dev, st_ino, path} datagrams to ncdefense over a Unix socket.
  *    ncdefense inserts those inodes into g_ProtectedFiles so the BPF
- *    hook can enforce the O_GIT_INTERNAL policy without needing xattrs.
+ *    hook can enforce the SYSHIGH/SYSLOW policy without needing xattrs.
  */
 #ifndef NCDEFENSE_FLAGS_H
 #define NCDEFENSE_FLAGS_H
@@ -30,22 +33,22 @@
 
 /* ── open-flag bits ──────────────────────────────────────────────────────── */
 
-#define O_GIT_INTERNAL  (1 << 30)   /* git reading its own .git/ internals   */
-#define O_GIT_EXTERNAL  (1U << 31)  /* git writing a workspace file (checkout)*/
+#define O_SYSHIGH  (1 << 30)   /* git reading its own .git/ internals   */
+#define O_SYSLOW  (1U << 31)  /* git writing a workspace file (checkout)*/
 
-/* Open a .git/ internal file for reading.  Sets O_GIT_INTERNAL so the BPF
+/* Open a .git/ internal file for reading.  Sets O_SYSHIGH so the BPF
  * raw tracepoint records it before the kernel strips the unknown bit. */
-static inline int git_open_internal(const char *path)
+static inline int git_open_syshigh(const char *path)
 {
     return syscall(SYS_openat, AT_FDCWD, path,
-                   O_RDONLY | O_CLOEXEC | O_GIT_INTERNAL, 0);
+                   O_RDONLY | O_CLOEXEC | O_SYSHIGH, 0);
 }
 
-/* Create / open a workspace file during checkout.  Sets O_GIT_EXTERNAL so
+/* Create / open a workspace file during checkout.  Sets O_SYSLOW so
  * the BPF hook can distinguish checkout writes from .git/ internal writes. */
-static inline int git_open_external(const char *path, int flags, unsigned int mode)
+static inline int git_open_syslow(const char *path, int flags, unsigned int mode)
 {
-    return syscall(SYS_openat, AT_FDCWD, path, flags | O_GIT_EXTERNAL, mode);
+    return syscall(SYS_openat, AT_FDCWD, path, flags | O_SYSLOW, mode);
 }
 
 /* ── .git/ registration protocol ────────────────────────────────────────── */
@@ -55,9 +58,10 @@ static inline int git_open_external(const char *path, int flags, unsigned int mo
 
 /* One datagram per protected inode sent from git to ncdefense. */
 struct ncdefense_reg_msg {
-    uint64_t st_dev;    /* raw glibc st_dev (new_encode_dev format) */
-    uint64_t st_ino;    /* raw st_ino                               */
-    char     path[256]; /* human-readable path for ncdefense logs   */
+    uint64_t st_dev;              /* raw glibc st_dev (new_encode_dev format) */
+    uint64_t st_ino;              /* raw st_ino                               */
+    char     path[256];           /* human-readable path for ncdefense logs   */
+    char     canonical_name[64];  /* basename of path — stored in BPF map     */
 };
 
 /*
@@ -109,6 +113,12 @@ static inline void ncdefense_register_git_dir(const char *git_dir)
         msg.st_dev = (uint64_t)st.st_dev;
         msg.st_ino = (uint64_t)st.st_ino;
         strncpy(msg.path, full, sizeof(msg.path) - 1);
+        /* canonical_name is the last path component — what the kernel sees
+         * in nd->last.name during traversal.  strrchr gives the basename. */
+        const char *slash = strrchr(full, '/');
+        strncpy(msg.canonical_name,
+                slash ? slash + 1 : full,
+                sizeof(msg.canonical_name) - 1);
 
         sendto(sock, &msg, sizeof(msg), 0,
                (struct sockaddr *)&addr, sizeof(addr));

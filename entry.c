@@ -87,7 +87,7 @@ static void remove_subtree(struct strbuf *path)
 static int create_file(const char *path, unsigned int mode)
 {
 	mode = (mode & 0100) ? 0777 : 0666;
-	return git_open_external(path, O_WRONLY | O_CREAT | O_EXCL, mode);
+	return git_open_syslow(path, O_WRONLY | O_CREAT | O_EXCL, mode);
 }
 
 void *read_blob_entry(const struct cache_entry *ce, size_t *size)
